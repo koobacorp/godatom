@@ -17,8 +17,9 @@ const juce::Colour topBar { 0xff1a1819 };
 static constexpr int kBaseW = 1040;
 static constexpr int kBaseH = 430;
 // Amount: knob on the left of the galaxy, readout capsule to its right, a clear gap between them.
-static constexpr float kAmtKnobX = 240, kAmtKnobY = 106, kAmtKnobS = 132;
-static constexpr float kAmtCapX  = 400, kAmtCapY  = 114, kAmtCapW = 140, kAmtCapH = 128;
+// v1.1: the galaxy is smaller to make room for the before/after analyzer on the right.
+static constexpr float kAmtKnobX = 212, kAmtKnobY = 112, kAmtKnobS = 116;
+static constexpr float kAmtCapX  = 330, kAmtCapY  = 108, kAmtCapW = 104, kAmtCapH = 128;
 
 void SilverLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h,
                                          float pos, float start, float end, juce::Slider&) {
@@ -103,6 +104,13 @@ GodAtomEditor::GodAtomEditor(GodAtomProcessor& p)
     addT(scInt, "INT"); addT(scExt, "EXT");
     addT(btnA, "A"); addT(btnB, "B");
     addT(animBtn, "Animation"); addT(autoBtn, "Auto-gain");
+    addT(matchBtn, "MATCH"); addT(anBtn, "Analyzer");
+    snapB.assign(ga::SpectrumAnalyzer::kN, 0.f); snapA.assign(ga::SpectrumAnalyzer::kN, 0.f);
+    matchBtn.setToggleState(proc.matchOn.load(), juce::dontSendNotification);
+    anBtn.setToggleState(proc.analyzerOn.load(), juce::dontSendNotification);
+    matchBtn.onClick = [this] { proc.matchOn = matchBtn.getToggleState(); repaint(); };
+    anBtn.onClick = [this] { proc.analyzerOn = anBtn.getToggleState(); analyzer.valid = false; resized(); repaint(); };
+    matchBtn.setTooltip("Level-match the AFTER curve to BEFORE so you see tone, not loudness");
 
     presetBox.onChange = [this] {
         int id = presetBox.getSelectedId();
@@ -135,6 +143,8 @@ GodAtomEditor::GodAtomEditor(GodAtomProcessor& p)
         meterBox.setVisible(proc.showSettings);
         animBtn.setVisible(proc.showSettings);
         autoBtn.setVisible(proc.showSettings);
+        anBtn.setVisible(proc.showSettings);
+        matchBtn.setVisible(!proc.showSettings && proc.analyzerOn);
         repaint();
     };
     saveBtn.onClick = [this] { showSavePrompt(); };
@@ -205,6 +215,7 @@ GodAtomEditor::GodAtomEditor(GodAtomProcessor& p)
     meterBox.setVisible(false);
     animBtn.setVisible(false);
     autoBtn.setVisible(false);
+    anBtn.setVisible(false);
 
     scaleBox.onChange = [this] { applyScaleFromParam(); };
 
@@ -331,6 +342,10 @@ void GodAtomEditor::resized() {
     meterBox.setVisible(settings);
     animBtn.setVisible(settings);
     autoBtn.setVisible(settings);
+    anBtn.setBounds(SR(330, 236, 160, 28).toNearestInt());
+    anBtn.setVisible(settings);
+    matchBtn.setBounds(SR(462 + 332 - 72, 49, 66, 18).toNearestInt());
+    matchBtn.setVisible(!settings && proc.analyzerOn.load());
     amountKnob.setVisible(!settings);
     charOn.setVisible(!settings);
 }
@@ -353,7 +368,16 @@ void GodAtomEditor::timerCallback() {
             pt.y = juce::jlimit(0.f, 1.f, pt.y);
         }
     }
+    matchBtn.setToggleState(proc.matchOn.load(), juce::dontSendNotification);
+    anBtn.setToggleState(proc.analyzerOn.load(), juce::dontSendNotification);
+    updateSpectrum();
     repaint();
+}
+
+void GodAtomEditor::updateSpectrum() {
+    if (!proc.analyzerOn.load()) return;
+    proc.copySpectrum(snapB.data(), snapA.data(), ga::SpectrumAnalyzer::kN);
+    analyzer.update(snapB.data(), snapA.data(), (float)juce::jmax(8000.0, proc.getSampleRate()), proc.matchOn.load());
 }
 
 void GodAtomEditor::mouseDown(const juce::MouseEvent& e) {
@@ -408,29 +432,121 @@ void GodAtomEditor::drawMeters(juce::Graphics& g, juce::Rectangle<float> area,
 }
 
 void GodAtomEditor::drawGr(juce::Graphics& g, juce::Rectangle<float> area, const ga::Meters& m) {
+    // Wide layout: label | bar | number. Bars show 0..-12 dB; the bracket marks the ~3 dB sweet spot.
     const char* names[3] = { "high", "mid", "low" };
     float vals[3] = { m.grHigh, m.grMid, m.grLow };
     float rowH = area.getHeight() / 3.0f;
     for (int i = 0; i < 3; ++i) {
-        auto row = area.withY(area.getY() + i * rowH).withHeight(rowH).reduced(0, 6);
+        auto row = area.withY(area.getY() + i * rowH).withHeight(rowH).reduced(S(4), S(5));
         g.setColour(col::mint);
         g.setFont(juce::FontOptions(S(12)));
         g.drawText(names[i], row.removeFromLeft(S(40)).toNearestInt(), juce::Justification::centredLeft, false);
+        auto num = row.removeFromRight(S(52));
         float gr = vals[i]; // already negative or 0
         float mag = juce::jlimit(0.f, 1.f, -gr / 12.f);
-        auto meter = row.removeFromLeft(S(70)).reduced(0, S(6));
+        auto meter = row.reduced(0, S(5));
         g.setColour(col::meterTrack);
         g.fillRoundedRectangle(meter, 2.0f);
         auto fill = meter.withWidth(juce::jmax(2.f, meter.getWidth() * mag));
         g.setColour(col::meter);
         g.fillRoundedRectangle(fill, 2.0f);
-        // target brackets around ~3 dB (0.25 of 12)
         float tx = meter.getX() + meter.getWidth() * 0.22f;
         float tw = meter.getWidth() * 0.18f;
         g.setColour(col::mint);
-        g.drawRect(tx, meter.getY() - 3.f, tw, meter.getHeight() + 6.f, 1.4f);
+        g.drawRect(tx, meter.getY() - 2.f, tw, meter.getHeight() + 4.f, 1.4f);
         g.setFont(juce::FontOptions(S(12)));
-        g.drawText(juce::String(gr, 1), row.toNearestInt(), juce::Justification::centredLeft, false);
+        g.drawText(juce::String(gr, 1) + " dB", num.toNearestInt(), juce::Justification::centredRight, false);
+    }
+}
+
+void GodAtomEditor::drawAnalyzer(juce::Graphics& g) {
+    auto panel = SR(462, 46, 332, 156);
+    g.setColour(juce::Colour(0xff060a08));
+    g.fillRoundedRectangle(panel, S(8));
+    g.setColour(col::meter);
+    g.drawRoundedRectangle(panel, S(8), 1.2f);
+    const bool on = proc.analyzerOn.load();
+    if (!on) {
+        g.setColour(col::label);
+        g.setFont(juce::FontOptions(S(13)));
+        g.drawText("analyzer off  (Settings > Analyzer)", panel.toNearestInt(), juce::Justification::centred, false);
+        return;
+    }
+    const bool match = proc.matchOn.load();
+    const juce::Colour kBefore(0xffb9b9bd), kBoost(0xff3ddc84), kCut(0xffffa21f);
+
+    // legend
+    g.setFont(juce::FontOptions(S(12)));
+    g.setColour(kBefore);
+    g.drawLine(S(472), S(58), S(488), S(58), S(2.0f));
+    g.drawText("before", SR(492, 50, 52, 16).toNearestInt(), juce::Justification::centredLeft, false);
+    g.setColour(col::mint);
+    g.drawLine(S(548), S(58), S(564), S(58), S(2.4f));
+    g.drawText("after", SR(568, 50, 40, 16).toNearestInt(), juce::Justification::centredLeft, false);
+    g.setColour(match ? col::label : col::label.withAlpha(0.6f));
+    g.drawText(match ? "level-matched" : "raw level", SR(612, 50, 80, 16).toNearestInt(), juce::Justification::centredLeft, false);
+
+    auto plot = SR(472, 72, 312, 94);
+    constexpr int N = ga::SpectrumAnalyzer::kPts;
+    const float range = 42.0f, top = analyzer.refTop;
+    auto xOf = [&](float hz) { return plot.getX() + plot.getWidth() * std::log(hz / 20.f) / std::log(1000.f); };
+    auto yOf = [&](float db) { return plot.getY() + plot.getHeight() * juce::jlimit(0.f, 1.f, (top - db) / range); };
+    auto xi = [&](int i) { return plot.getX() + plot.getWidth() * ((float)i + 0.5f) / (float)N; };
+
+    // grid
+    g.setFont(juce::FontOptions(S(11)));
+    const float gridHz[] = { 50, 100, 200, 500, 1000, 2000, 5000, 10000 };
+    const char* gridTxt[] = { "50", "100", "200", "500", "1k", "2k", "5k", "10k" };
+    for (int k = 0; k < 8; ++k) {
+        float x = xOf(gridHz[k]);
+        g.setColour(juce::Colour(0xff26302b));
+        g.drawVerticalLine((int)x, plot.getY(), plot.getBottom());
+        g.setColour(col::label.withAlpha(0.85f));
+        g.drawText(gridTxt[k], juce::Rectangle<float>(x - S(14), plot.getBottom() + S(1), S(28), S(12)).toNearestInt(),
+                   juce::Justification::centred, false);
+    }
+    for (int k = 1; k < 4; ++k) {
+        g.setColour(juce::Colour(0xff1b231f));
+        g.drawHorizontalLine((int)(plot.getY() + plot.getHeight() * (float)k / 4.f), plot.getX(), plot.getRight());
+    }
+
+    if (analyzer.valid) {
+        // shaded difference between the curves
+        for (int i = 0; i + 1 < N; ++i) {
+            float d = 0.5f * (analyzer.diffDb[(size_t)i] + analyzer.diffDb[(size_t)i + 1]);
+            juce::Path q;
+            q.startNewSubPath(xi(i), yOf(analyzer.dbBefore[(size_t)i]));
+            q.lineTo(xi(i + 1), yOf(analyzer.dbBefore[(size_t)i + 1]));
+            q.lineTo(xi(i + 1), yOf(analyzer.dbAfter[(size_t)i + 1]));
+            q.lineTo(xi(i), yOf(analyzer.dbAfter[(size_t)i]));
+            q.closeSubPath();
+            g.setColour((d >= 0 ? kBoost : kCut).withAlpha(juce::jlimit(0.50f, 0.95f, 0.50f + std::abs(d) * 0.10f)));
+            g.fillPath(q);
+        }
+        auto curve = [&](const std::array<float, N>& v, juce::Colour c, float w) {
+            juce::Path p;
+            for (int i = 0; i < N; ++i) {
+                if (i == 0) p.startNewSubPath(xi(i), yOf(v[(size_t)i])); else p.lineTo(xi(i), yOf(v[(size_t)i]));
+            }
+            g.setColour(c);
+            g.strokePath(p, juce::PathStrokeType(S(w), juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        };
+        curve(analyzer.dbBefore, kBefore, 1.5f);
+        curve(analyzer.dbAfter, col::mint, 2.0f);
+    }
+
+    // region readouts: what the processing did to low / mid / high
+    auto fmtD = [](float d) { return (d >= 0.05f ? "+" : d <= -0.05f ? "-" : "") + juce::String(std::abs(d) < 0.05f ? 0.0f : std::abs(d), 1); };
+    const char* nm[3] = { "low", "mid", "high" };
+    float dv[3] = { analyzer.lowDiff, analyzer.midDiff, analyzer.highDiff };
+    for (int k = 0; k < 3; ++k) {
+        auto cell = SR(472 + 104.0f * (float)k, 182, 104, 16);
+        g.setColour(col::label);
+        g.setFont(juce::FontOptions(S(12)));
+        g.drawText(nm[k], cell.removeFromLeft(S(30)).toNearestInt(), juce::Justification::centredLeft, false);
+        g.setColour(std::abs(dv[k]) < 0.5f ? col::label : (dv[k] > 0 ? kBoost : kCut));
+        g.setFont(juce::FontOptions(S(13)).withStyle("Bold"));
+        g.drawText(fmtD(dv[k]) + " dB", cell.toNearestInt(), juce::Justification::centredLeft, false);
     }
 }
 
@@ -469,11 +585,11 @@ void GodAtomEditor::drawGalaxy(juce::Graphics& g, juce::Rectangle<float> area, f
     g.setColour(juce::Colour(0xcc0b0a0e));
     g.fillRoundedRectangle(cap, S(18));
     g.setColour(col::mint);
-    g.setFont(juce::FontOptions(S(16)));
+    g.setFont(juce::FontOptions(S(15)));
     g.drawText("amount", cap.withHeight(S(28)).translated(0, S(10)).toNearestInt(),
                juce::Justification::centred, false);
     g.setColour(juce::Colours::white);
-    g.setFont(juce::FontOptions(S(36)).withStyle("Bold"));
+    g.setFont(juce::FontOptions(S(32)).withStyle("Bold"));
     g.drawText(juce::String((int)std::lround(amount)) + "%",
                cap.withY(cap.getY() + S(34)).withHeight(S(48)).toNearestInt(),
                juce::Justification::centred, false);
@@ -508,15 +624,15 @@ void GodAtomEditor::drawChassis(juce::Graphics& g) {
     g.setFont(juce::FontOptions(S(13)));
     g.drawText("input", SR(36, 304, 92, 16).toNearestInt(), juce::Justification::centred, false);
     g.drawText("eq", SR(126, 304, 64, 16).toNearestInt(), juce::Justification::centred, false);
-    g.drawText("gain reduction", SR(630, 304, 140, 16).toNearestInt(), juce::Justification::centred, false);
+    g.drawText("gain reduction", SR(558, 304, 140, 16).toNearestInt(), juce::Justification::centred, false);
     g.drawText("limiter", SR(800, 304, 92, 16).toNearestInt(), juce::Justification::centred, false);
     g.drawText("output", SR(912, 304, 92, 16).toNearestInt(), juce::Justification::centred, false);
 }
 
 void GodAtomEditor::drawSettings(juce::Graphics& g) {
     if (!proc.showSettings.load()) return;
-    auto pan = SR(300, 50, 440, 200);
-    g.setColour(juce::Colour(0xee121214));
+    auto pan = SR(300, 50, 440, 230);
+    g.setColour(juce::Colour(0xff121214));
     g.fillRoundedRectangle(pan, 10.0f);
     g.setColour(col::mint);
     g.drawRoundedRectangle(pan, 10.0f, 1.2f);
@@ -526,6 +642,7 @@ void GodAtomEditor::drawSettings(juce::Graphics& g) {
     g.setFont(juce::FontOptions(S(12)));
     g.drawText("Oversample", SR(330, 82, 200, 16).toNearestInt(), juce::Justification::centredLeft, false);
     g.drawText("Meters", SR(330, 130, 200, 16).toNearestInt(), juce::Justification::centredLeft, false);
+    g.drawText("Before / after display", SR(330, 220, 200, 16).toNearestInt(), juce::Justification::centredLeft, false);
 }
 
 void GodAtomEditor::paint(juce::Graphics& g) {
@@ -567,8 +684,10 @@ void GodAtomEditor::paint(juce::Graphics& g) {
     g.drawText("mid",  SR(126, 204, 64, 14).toNearestInt(), juce::Justification::centred, false);
     g.drawText("low",  SR(126, 276, 64, 14).toNearestInt(), juce::Justification::centred, false);
 
-    drawGalaxy(g, SR(220, 48, 400, 240), p.amount, level);
-    drawGr(g, SR(630, 84, 160, 200), m);
+    drawGalaxy(g, SR(200, 48, 250, 240), p.amount, level);
+    if (!analyzer.valid) updateSpectrum();
+    drawAnalyzer(g);
+    drawGr(g, SR(462, 208, 332, 84), m);
 
     // limiter numbers
     g.setColour(col::mint);

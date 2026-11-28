@@ -29,7 +29,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout GodAtomProcessor::layout() {
     v.emplace_back(pf("eqMid", "Mid", -6.f, 6.f, 0.f, "dB"));
     v.emplace_back(pf("eqLow", "Low", -6.f, 6.f, 0.f, "dB"));
     v.emplace_back(pf("amount", "Amount", 0.f, 200.f, 100.f, "%"));
-    v.emplace_back(pf("limiter", "Limiter", 0.f, 12.f, 5.f, "dB"));
+    v.emplace_back(pf("limiter", "Limiter", 0.f, 12.f, 2.f, "dB"));   // v1.1: new instances start at +2 (saved projects keep their value)
     v.emplace_back(pb("eqOn", "EQ On", true));
     v.emplace_back(pb("characterOn", "Amount On", true));
     v.emplace_back(pb("limiterOn", "Limiter On", true));
@@ -263,8 +263,26 @@ void GodAtomProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
         juce::FloatVectorOperations::copy(L, inBuf.getReadPointer(0), n);
         juce::FloatVectorOperations::copy(R, inBuf.getReadPointer(1), n);
     }
+    // v1.1: 'before' is the mid signal after Input gain, taken before the engine touches the buffer.
+    const bool an = analyzerOn.load(std::memory_order_relaxed);
+    if (an) {
+        const float inG = ga::dbToLin(p.inputDb);
+        for (int i = 0; i < n; i += 512) {
+            int m = std::min(512, n - i);
+            for (int k = 0; k < m; ++k) scrA[(size_t)k] = delayBefore(0.5f * (L[i + k] + R[i + k]) * inG);
+            ringBefore.pushBlock(scrA.data(), m);
+        }
+    }
     engine.process(L, R, scL, scR, n, p);
     meters = engine.meters();
+    if (an) {
+        const float invOut = 1.0f / std::max(ga::dbToLin(p.outputDb), 1.0e-6f);
+        for (int i = 0; i < n; i += 512) {
+            int m = std::min(512, n - i);
+            for (int k = 0; k < m; ++k) scrA[(size_t)k] = 0.5f * (L[i + k] + R[i + k]) * invOut;
+            ringAfter.pushBlock(scrA.data(), m);
+        }
+    }
 
     if (p.autoGain) {
         float inL = meters.inLufs, outL = meters.outLufs;
@@ -283,18 +301,43 @@ void GodAtomProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, ju
     const int n = buffer.getNumSamples();
     if (n <= 0 || buffer.getNumChannels() < 2) return;
     auto main = getBusBuffer(buffer, false, 0);
-    engine.process(main.getWritePointer(0), main.getWritePointer(1), nullptr, nullptr, n, p);
+    float* bL = main.getWritePointer(0);
+    float* bR = main.getWritePointer(1);
+    const bool an = analyzerOn.load(std::memory_order_relaxed);
+    if (an) {
+        for (int i = 0; i < n; i += 512) {
+            int m = std::min(512, n - i);
+            for (int k = 0; k < m; ++k) scrA[(size_t)k] = delayBefore(0.5f * (bL[i + k] + bR[i + k]));
+            ringBefore.pushBlock(scrA.data(), m);
+        }
+    }
+    engine.process(bL, bR, nullptr, nullptr, n, p);
     meters = engine.meters();
+    if (an) {
+        for (int i = 0; i < n; i += 512) {
+            int m = std::min(512, n - i);
+            for (int k = 0; k < m; ++k) scrA[(size_t)k] = 0.5f * (bL[i + k] + bR[i + k]);
+            ringAfter.pushBlock(scrA.data(), m);
+        }
+    }
 }
 
 void GodAtomProcessor::getStateInformation(juce::MemoryBlock& dest) {
-    if (auto xml = apvts.copyState().createXml())
+    auto state = apvts.copyState();
+    state.setProperty("uiAnalyzer", analyzerOn.load(), nullptr);   // v1.1 display settings (older builds ignore these)
+    state.setProperty("uiMatch", matchOn.load(), nullptr);
+    if (auto xml = state.createXml())
         copyXmlToBinary(*xml, dest);
 }
 void GodAtomProcessor::setStateInformation(const void* data, int size) {
     if (auto xml = getXmlFromBinary(data, size))
-        if (xml->hasTagName(apvts.state.getType()))
-            apvts.replaceState(juce::ValueTree::fromXml(*xml));
+        if (xml->hasTagName(apvts.state.getType())) {
+            auto vt = juce::ValueTree::fromXml(*xml);
+            // Projects saved by v1.0 have no display settings: keep the defaults (analyzer on, match on).
+            analyzerOn = vt.hasProperty("uiAnalyzer") ? (bool)vt.getProperty("uiAnalyzer") : true;
+            matchOn    = vt.hasProperty("uiMatch")    ? (bool)vt.getProperty("uiMatch")    : true;
+            apvts.replaceState(vt);
+        }
 }
 
 juce::AudioProcessorEditor* GodAtomProcessor::createEditor() { return new GodAtomEditor(*this); }

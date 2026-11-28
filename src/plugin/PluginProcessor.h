@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Engine.h"
+#include "Analyzer.h"
 
 class GodAtomProcessor : public juce::AudioProcessor {
 public:
@@ -57,8 +58,18 @@ public:
 
     std::atomic<bool> showSettings { false };
 
+    // v1.1 before/after display (UI settings, saved with the state but not automatable parameters)
+    std::atomic<bool> analyzerOn { true };
+    std::atomic<bool> matchOn { true };
+    void copySpectrum(float* before, float* after, int n) const { ringBefore.copyLatest(before, n); ringAfter.copyLatest(after, n); }
+
 private:
     void syncLatency();
+    ga::SpectrumRing ringBefore, ringAfter;
+    std::array<float, 512> scrA {};
+    std::array<float, 128> latDly {};   // delays the 'before' capture by the plugin latency so both traces line up
+    int latPos = 0;
+    float delayBefore(float v) { float o = latDly[(size_t)latPos]; latDly[(size_t)latPos] = v; if (++latPos >= ga::kLookaheadHost) latPos = 0; return o; }
     ga::Engine engine;
     ga::Meters meters;
     int program = 0;

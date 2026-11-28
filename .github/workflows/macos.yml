@@ -53,14 +53,14 @@ jobs:
           mkdir -p "pkg/GOD ATOM"
           cp -R "build/GodAtom_artefacts/Release/VST3/GOD ATOM.vst3" "pkg/GOD ATOM/"
           cp README.md TESTING.md LICENSE "pkg/GOD ATOM/"
-          cd pkg && zip -9 -r -y -q "$GITHUB_WORKSPACE/GODATOM-macOS-universal-v1.0.0.zip" "GOD ATOM"
-          shasum -a 256 "$GITHUB_WORKSPACE/GODATOM-macOS-universal-v1.0.0.zip" | tee "$GITHUB_WORKSPACE/sha256.txt"
+          cd pkg && zip -9 -r -y -q "$GITHUB_WORKSPACE/GODATOM-macOS-universal-v1.1.0.zip" "GOD ATOM"
+          shasum -a 256 "$GITHUB_WORKSPACE/GODATOM-macOS-universal-v1.1.0.zip" | tee "$GITHUB_WORKSPACE/sha256.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: GODATOM-macOS-universal-v1.0.0
+          name: GODATOM-macOS-universal-v1.1.0
           path: |
-            GODATOM-macOS-universal-v1.0.0.zip
+            GODATOM-macOS-universal-v1.1.0.zip
             shots/*.png
             shots/diag/*
             engine-test-log.txt

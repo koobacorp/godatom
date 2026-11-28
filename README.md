@@ -9,12 +9,18 @@ It is original software: original DSP, original artwork, original name. The layo
 - **Input** — level into the chain. Aim for the green brackets on the left meters.
 - **High / Mid / Low** — a simple pre-EQ, ±6 dB. These stay active when Amount is at 0.
 - **Amount** — 0–200%. This is the character: a mid/side house curve, mid-keyed multiband glue, a high-side tilt, and odd-harmonic saturation. 100% is the starting point.
-- **Limiter** — loudness. Default is +5 dB of input gain. The ceiling is −0.1 dBFS (true-peak-ish). Raising Output cannot emit overs.
+- **Limiter** — loudness. Default is +2 dB of input gain (v1.1; the Loud preset uses +5). The ceiling is −0.1 dBFS (true-peak-ish). Raising Output cannot emit overs.
 - **Output** — level after the limiter.
 - **Sidechain INT / EXT** — the multiband detector can key off the mix or an external input. The limiter always keys off the main signal.
 - **Settings** — oversampling (1× / 2× / 4× / 8×), RMS or short-term LUFS meters, animation on/off, auto-gain compare.
 
-Factory presets: Default, Indie, Ambient, Late Night, Folk, Glue Only, Wide Air, Quiet Mix.
+- **Before / after display** (v1.1) — the panel in the middle shows the spectrum of what goes in (grey) and what comes out (mint) with the difference shaded: green where the processing boosts, amber where it cuts. Read-outs underneath give the average change in the low (below 150 Hz), mid and high (above 6 kHz) regions. **MATCH** (on by default) level-matches the two curves so you see tone, not loudness; turn it off to see the raw level change. Settings → Analyzer switches the display off. The display never touches the audio.
+
+Factory presets: Default, Indie, Ambient, Late Night, Folk, Glue Only, Wide Air, Quiet Mix, Loud.
+
+## What changed in v1.1
+
+Version 1.1 is a tone-balance update: the bass keeps its weight (a slow low-band catch-up and an uncompressed sub region), the saturator no longer adds hidden small-signal gain to the highs, the default limiter is +2 dB instead of +5 dB, the true-peak detector now uses proper 4× interpolation, and the output ceiling has a soft knee. Parameter IDs, ranges and names are unchanged, so existing projects and user presets still load. The plan and the measurements behind it are in `docs/PLAN-v1.1.md`; `scripts/` holds the offline renderer and the level-matched analysis used for them.
 
 **Save** writes a named user preset to `~/Library/Audio/Presets/GOD ATOM` (an XML snapshot of the current parameters) and adds it to the preset menu. The same folder is scanned on launch, so those presets come back in a new session.
 

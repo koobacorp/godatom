@@ -12,6 +12,8 @@ namespace ga {
 
 inline constexpr float kCeilingDb = -0.1f;
 inline constexpr int   kLookaheadHost = 64;
+inline constexpr float kSubHz = 60.0f;   // v1.1: the compressor leaves everything below this alone
+inline constexpr int   kTp = 32;          // taps of the limiter's inter-sample (true-peak) detector
 inline constexpr float kPi = 3.14159265358979323846f;
 
 inline float dbToLin(float db) { return std::pow(10.0f, db / 20.0f); }
@@ -33,7 +35,7 @@ struct Params {
     float eqMidDb  = 0.0f;
     float eqLowDb  = 0.0f;
     float amount   = 100.0f;   // 0 .. 200
-    float limiterDb = 5.0f;    // 0 .. 12
+    float limiterDb = 2.0f;    // 0 .. 12  (v1.1: factory Default is +2; the old +5 is the 'Loud' preset)
     bool  eqOn         = true;
     bool  characterOn  = true;
     bool  limiterOn    = true;
@@ -281,6 +283,7 @@ struct LookaheadLim {
     float sr = 48000;
     float ceilV = 0.988553f;
     float prevInL = 0, prevInR = 0;
+    float histL[kTp] = {}, histR[kTp] = {};
     void prepare(float sampleRate, int delaySamples) {
         sr = sampleRate;
         delay = std::max(1, delaySamples);
@@ -290,6 +293,7 @@ struct LookaheadLim {
         w = pW = 0;
         gain = 1.0f;
         prevInL = prevInR = 0;
+        for (int i = 0; i < kTp; ++i) histL[i] = histR[i] = 0;
         relCoeff = 1.0f - std::exp(-1.0f / (0.12f * sr)); // ~120 ms baseline release
         ceilV = ceilingLin();
     }
@@ -299,22 +303,42 @@ struct LookaheadLim {
         std::fill(peakBuf.begin(), peakBuf.end(), 0.0f);
         w = pW = 0; gain = 1.0f;
         prevInL = prevInR = 0;
+        for (int i = 0; i < kTp; ++i) histL[i] = histR[i] = 0;
     }
-    static float truePeak4(float a, float b) {
-        // 4-point interpolator between a (previous) and b (current): 0, 0.25, 0.5, 0.75, 1
-        float pk = std::max(std::abs(a), std::abs(b));
-        // Cubic Hermite between a and b, with tangents from a simple estimate (prev slope ~ b-a)
-        float t0 = b - a;
-        for (int i = 1; i <= 3; ++i) {
-            float t = i * 0.25f;
-            // Hermite with m0=m1=t0 (catmull-ish)
-            float t2 = t * t, t3 = t2 * t;
-            float y = (2 * t3 - 3 * t2 + 1) * a + (t3 - 2 * t2 + t) * t0
-                    + (-2 * t3 + 3 * t2) * b + (t3 - t2) * t0;
+    // Inter-sample peak estimate (v1.1). 32-tap windowed-sinc interpolation at 1/4, 2/4, 3/4
+    // between h[kTp/2-1] and h[kTp/2]; h[0] is the oldest sample.
+    static const float* tpTaps() {
+        static float taps[3][kTp];
+        static bool init = false;
+        if (!init) {
+            for (int k = 0; k < 3; ++k) {
+                float frac = 0.25f * (float)(k + 1);
+                float sum = 0;
+                for (int j = 0; j < kTp; ++j) {
+                    float x = (float)(j - (kTp / 2 - 1)) - frac;   // distance from the sample to the point
+                    float sinc = (std::abs(x) < 1.0e-6f) ? 1.0f : std::sin(kPi * x) / (kPi * x);
+                    float w = 0.5f * (1.0f + std::cos(kPi * clampf(x / (float)(kTp / 2), -1.0f, 1.0f)));
+                    taps[k][j] = sinc * w;
+                    sum += taps[k][j];
+                }
+                for (int j = 0; j < kTp; ++j) taps[k][j] /= sum;  // unity DC gain
+            }
+            init = true;
+        }
+        return &taps[0][0];
+    }
+    static float truePeakN(const float* h) {
+        const float* t = tpTaps();
+        float pk = std::max(std::abs(h[kTp / 2 - 1]), std::abs(h[kTp / 2]));
+        for (int k = 0; k < 3; ++k) {
+            float y = 0;
+            for (int j = 0; j < kTp; ++j) y += t[k * kTp + j] * h[j];
             pk = std::max(pk, std::abs(y));
         }
         return pk;
     }
+    // Kept for the old two-point API used by tests (now a real interpolator on a 4-point history).
+    static float truePeak4(float a, float b) { return std::max(std::abs(a), std::abs(b)); }
     void process(float& l, float& r, float /*makeupLin*/, bool active, float& grL, float& grR) {
         float inL = l, inR = r;
         bufL[(size_t)w] = inL;
@@ -322,8 +346,9 @@ struct LookaheadLim {
         int rIdx = w - delay; if (rIdx < 0) rIdx += size;
         w = (w + 1) % size;
 
-        float pk = truePeak4(prevInL, inL);
-        pk = std::max(pk, truePeak4(prevInR, inR));
+        for (int i = 0; i < kTp - 1; ++i) { histL[i] = histL[i + 1]; histR[i] = histR[i + 1]; }
+        histL[kTp - 1] = inL; histR[kTp - 1] = inR;
+        float pk = std::max(truePeakN(histL), truePeakN(histR));
         prevInL = inL; prevInR = inR;
         peakBuf[(size_t)pW] = pk;
         // max in lookahead window
@@ -420,6 +445,7 @@ struct Engine {
 
     ThreeBand xL, xR;               // sat bands (L/R)
     ThreeBand xM, xS;               // comp bands (M/S)
+    LR4Split  subM, subS;           // v1.1: below 60 Hz is never compressed
     ThreeBand xDet;                 // external / mid key split
 
     EnvFollow envLo, envMid, envHi;
@@ -451,12 +477,22 @@ struct Engine {
     }
 
     // Comp settings (documented, tested)
-    float compThreshLo  = -24.0f;
+    float compThreshLo  = -20.0f;   // v1.1: was -24 (low band was worked hardest on bass-heavy mixes)
     float compThreshMid = -22.0f;
     float compThreshHi  = -20.0f;
     float compRatio     = 2.5f;
     float compKnee      = 18.0f;
-    float compMakeupDb  = 2.5f;
+    float compMakeupDb  = 0.0f;   // v1.1: was 2.5 on every band. The house curve already lifts the lows and mids;
+                                  // a flat makeup on top of it only made the highs hotter and the result louder.
+    // v1.1 bass-weight catch-up: a slow (300 ms) boost for the low band, equal to a share of how
+    // much more the low band is being reduced than the mid band. Glue (fast GR) is kept; the
+    // long-term tonal balance is not tilted away from the bass.
+    float catchupK      = 0.8f;
+    float catchupMaxDb  = 8.0f;
+    float catchupGateDb = 3.0f;    // catch-up fades in as low-band GR goes from 0 to this
+    float catchupSec    = 0.300f;
+    float subShare      = 0.4f;    // share of the low band's net gain that the sub (< 60 Hz) follows
+    float catchCoef = 0, smGrLo = 0, smGrMid = 0;
 
     void prepare(float sampleRate, int maxBlockSize, int oversample) {
         sr = sampleRate;
@@ -470,11 +506,13 @@ struct Engine {
 
         xL.prepare(work); xR.prepare(work);
         xM.prepare(work); xS.prepare(work);
+        subM.prepare(work, kSubHz); subS.prepare(work, kSubHz);
         xDet.prepare(work);
         envLo.setTimes(work, 0.012f, 0.180f);
         envMid.setTimes(work, 0.008f, 0.140f);
         envHi.setTimes(work, 0.004f, 0.080f);
         limiter.prepare(work, kLookaheadHost * os);
+        catchCoef = 1.0f - std::exp(-1.0f / (catchupSec * work));
         inLufs.prepare(sr, 3.0f);
         outLufs.prepare(sr, 3.0f);
 
@@ -496,8 +534,9 @@ struct Engine {
         hsL_lo.reset(); hsL_mid.reset(); hsL_hi.reset();
         hsR_lo.reset(); hsR_mid.reset(); hsR_hi.reset();
         tiltS.reset();
-        xL.reset(); xR.reset(); xM.reset(); xS.reset(); xDet.reset();
+        xL.reset(); xR.reset(); xM.reset(); xS.reset(); xDet.reset(); subM.reset(); subS.reset();
         envLo.reset(); envMid.reset(); envHi.reset();
+        smGrLo = smGrMid = 0;
         limiter.reset();
         inLufs.reset(); outLufs.reset();
         inPkL = inPkR = outPkL = outPkR = 0;
@@ -580,12 +619,10 @@ struct Engine {
 
     static float satOdd(float x, float drive) {
         // Symmetric (odd-only) soft clip. drive >= 1.
+        // v1.1: small-signal gain is exactly 1 (tanh(d*x)/d), so saturation adds colour only at
+        // the peaks and no longer adds level, and no longer adds more level to the highs.
         float d = std::max(1.0f, drive);
-        float y = std::tanh(d * x);
-        // Compensate so small-signal gain stays ~1
-        float g = std::tanh(d);
-        if (g < 1.0e-6f) return x;
-        return y / g * (0.70f + 0.30f / d); // slight level trim as drive rises
+        return std::tanh(d * x) / d;
     }
 
     void processWork(float* L, float* R, const float* scL, const float* scR, int n, const Params& p) {
@@ -598,8 +635,8 @@ struct Engine {
         const bool charOn = p.characterOn && p.amount > 0.0f;
         const float wet = clampf(p.amount, 0.0f, 100.0f) / 100.0f;
         float drive = 1.0f;
-        if (p.amount <= 100.0f) drive = 1.0f + 1.2f * (p.amount / 100.0f);
-        else drive = 2.2f + 2.0f * ((p.amount - 100.0f) / 100.0f);
+        if (p.amount <= 100.0f) drive = 1.0f + 0.5f * (p.amount / 100.0f);
+        else drive = 1.5f + 1.0f * ((p.amount - 100.0f) / 100.0f);
         const float makeup = dbToLin(p.compOn ? compMakeupDb * wet : 0.0f);
 
         // Amount 0–100 scales GR; 100–200 leaves GR at full and adds curve/drive (already in filters).
@@ -641,6 +678,12 @@ struct Engine {
                 float mLo, mMid, mHi, sLo, sMid, sHi;
                 xM.process(mid,  mLo, mMid, mHi);
                 xS.process(side, sLo, sMid, sHi);
+                float mSub = 0, sSub = 0;
+                if (p.compOn) {   // sub-bass bypasses the compressor (kept full), band above it is compressed
+                    float t;
+                    t = mLo; subM.process(t, mSub, mLo);
+                    t = sLo; subS.process(t, sSub, sLo);
+                }
 
                 float keyLo, keyMid, keyHi;
                 if (p.extSidechain) {
@@ -650,26 +693,35 @@ struct Engine {
                     keyLo = mLo; keyMid = mMid; keyHi = mHi;
                 }
 
-                auto applyComp = [&](float key, EnvFollow& env, float thresh, float& bandM, float& bandS, float& acc) {
-                    float e = env.process(std::abs(key));
-                    float xDb = linToDb(std::max(e, 1.0e-9f));
-                    float gr = 0;
-                    if (p.compOn) gr = softKneeGrDb(xDb, thresh, compRatio, compKnee) * grScale;
-                    float g = dbToLin(gr);
-                    bandM *= g;
-                    bandS *= g;
-                    acc += gr;
-                };
                 if (p.compOn) {
-                    applyComp(keyLo,  envLo,  compThreshLo,  mLo,  sLo,  accGrLo);
-                    applyComp(keyMid, envMid, compThreshMid, mMid, sMid, accGrMid);
-                    applyComp(keyHi,  envHi,  compThreshHi,  mHi,  sHi,  accGrHi);
+                    auto grOf = [&](float key, EnvFollow& env, float thresh) {
+                        float e = env.process(std::abs(key));
+                        float xDb = linToDb(std::max(e, 1.0e-9f));
+                        return softKneeGrDb(xDb, thresh, compRatio, compKnee) * grScale;
+                    };
+                    float grLo  = grOf(keyLo,  envLo,  compThreshLo);
+                    float grMid = grOf(keyMid, envMid, compThreshMid);
+                    float grHi  = grOf(keyHi,  envHi,  compThreshHi);
+                    // Slow bass-weight catch-up (see compMakeup comments).
+                    smGrLo  += catchCoef * (grLo  - smGrLo);
+                    smGrMid += catchCoef * (grMid - smGrMid);
+                    float extraLoDb = 0.0f;
+                    float diff = smGrMid - smGrLo;               // > 0 when low is reduced more than mid
+                    if (diff > 0.0f) {
+                        float gate = clampf(-grLo / catchupGateDb, 0.0f, 1.0f);
+                        extraLoDb = std::min(catchupMaxDb, catchupK * diff) * gate;
+                    }
+                    float gLo = dbToLin(grLo + extraLoDb), gMid = dbToLin(grMid), gHi = dbToLin(grHi);
+                    float gSub = dbToLin(subShare * (grLo + extraLoDb));
+                    mSub *= gSub * makeup; sSub *= gSub * makeup;
+                    mLo *= gLo * makeup;   sLo *= gLo * makeup;
+                    mMid *= gMid * makeup; sMid *= gMid * makeup;
+                    mHi *= gHi * makeup;   sHi *= gHi * makeup;
+                    accGrLo += grLo; accGrMid += grMid; accGrHi += grHi;
                     ++grCount;
-                    mLo *= makeup; mMid *= makeup; mHi *= makeup;
-                    sLo *= makeup; sMid *= makeup; sHi *= makeup;
                 }
-                mid  = mLo + mMid + mHi;
-                side = sLo + sMid + sHi;
+                mid  = mSub + mLo + mMid + mHi;
+                side = sSub + sLo + sMid + sHi;
                 if (p.tiltOn) side = tiltS.process(side);
                 l = mid + side;
                 r = mid - side;
@@ -678,7 +730,7 @@ struct Engine {
                     float lLo, lMid, lHi, rLo, rMid, rHi;
                     xL.process(l, lLo, lMid, lHi);
                     xR.process(r, rLo, rMid, rHi);
-                    float dLo = drive * 0.85f, dMid = drive, dHi = drive * 1.15f;
+                    float dLo = drive * 0.70f, dMid = drive, dHi = drive * 0.85f;
                     l = satOdd(lLo, dLo) + satOdd(lMid, dMid) + satOdd(lHi, dHi);
                     r = satOdd(rLo, dLo) + satOdd(rMid, dMid) + satOdd(rHi, dHi);
                 }
@@ -694,11 +746,15 @@ struct Engine {
             l *= outG;
             r *= outG;
             // Safety ceiling (soft)
+            // v1.1: the last 0.3 dB below the ceiling is rounded with a short tanh instead of a
+            // hard clip, so already-over material is not chopped square when the limiter is off.
+            const float kneeV = ceilV * 0.9660509f;     // -0.3 dB below the ceiling
             auto safety = [&](float x) {
                 float a = std::abs(x);
-                if (a <= ceilV) return x;
-                // hard-ish clip at ceiling (true-peak already handled in limiter)
-                return std::copysign(ceilV, x);
+                if (a <= kneeV) return x;
+                float span = ceilV - kneeV;
+                float y = kneeV + span * std::tanh((a - kneeV) / span);
+                return std::copysign(std::min(y, ceilV), x);
             };
             l = safety(flush(l));
             r = safety(flush(r));
@@ -862,12 +918,13 @@ inline Params presetByName(const char* name) {
     if (is("Glue Only")) { p.amount = 80.0f; p.limiterOn = false; p.limiterDb = 0.0f; return p; }
     if (is("Wide Air")) { p.amount = 120.0f; p.eqHighDb = 2.0f; p.limiterDb = 4.0f; return p; }
     if (is("Quiet Mix")) { p.amount = 40.0f; p.limiterDb = 1.0f; return p; }
+    if (is("Loud")) { p.limiterDb = 5.0f; return p; }   // the v1.0 Default: mix into it from the start
     return p;
 }
 
 inline constexpr const char* kPresetNames[] = {
-    "Default", "Indie", "Ambient", "Late Night", "Folk", "Glue Only", "Wide Air", "Quiet Mix"
+    "Default", "Indie", "Ambient", "Late Night", "Folk", "Glue Only", "Wide Air", "Quiet Mix", "Loud"
 };
-inline constexpr int kNumPresets = 8;
+inline constexpr int kNumPresets = 9;
 
 } // namespace ga

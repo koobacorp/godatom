@@ -46,6 +46,21 @@ static void makeMix(std::vector<float>& L, std::vector<float>& R, int n, double 
     }
 }
 
+// A fuller, more music-like test signal: pink-ish noise bed + kick + tone + hats (for analyzer screenshots).
+static void makeRich(std::vector<float>& L, std::vector<float>& R, int n, double sr) {
+    makeMix(L, R, n, sr);
+    uint32_t rng = 0xBEEFu;
+    float b0 = 0, b1 = 0, b2 = 0;
+    for (int i = 0; i < n; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        float w = ((float)((rng >> 9) & 0xffff) / 32768.f - 1.f);
+        b0 = 0.99765f * b0 + w * 0.0990460f; b1 = 0.96300f * b1 + w * 0.2965164f; b2 = 0.57000f * b2 + w * 1.0526913f;
+        float pink = (b0 + b1 + b2 + w * 0.1848f) * 0.07f;
+        L[(size_t)i] = juce::jlimit(-1.f, 1.f, L[(size_t)i] * 0.6f + pink);
+        R[(size_t)i] = juce::jlimit(-1.f, 1.f, R[(size_t)i] * 0.6f + pink * 0.9f);
+    }
+}
+
 struct Rig {
     GodAtomProcessor p;
     double sr; int block;
@@ -121,6 +136,19 @@ int main() {
     std::vector<float> inL, inR, outL, outR;
     makeMix(inL, inR, n, sr);
 
+    // v1.1 defaults: limiter +2 for new instances, "Loud" preset appended (+5), nine presets
+    {
+        Rig r;
+        CHECKM(std::abs(r.p.readParams().limiterDb - 2.0f) < 0.01f, "default limiter %f", r.p.readParams().limiterDb);
+        CHECKM(r.p.getNumPrograms() >= 9, "programs %d", r.p.getNumPrograms());
+        CHECK(r.p.getProgramName(8) == "Loud");
+        CHECK(r.p.getProgramName(0) == "Default");
+        r.p.applyPreset(8);
+        CHECKM(std::abs(r.p.readParams().limiterDb - 5.0f) < 0.01f, "Loud limiter %f", r.p.readParams().limiterDb);
+        r.p.applyPreset(0);
+        CHECKM(std::abs(r.p.readParams().limiterDb - 2.0f) < 0.01f, "Default preset limiter %f", r.p.readParams().limiterDb);
+    }
+
     // Default process + ceiling
     {
         Rig r(sr, 256);
@@ -195,6 +223,56 @@ int main() {
         chk("input +4", [](ga::Params& p){ p.inputDb = 4; });
     }
 
+    // v1.1 analyzer: it never touches the audio (on/off and MATCH on/off are bit-identical)
+    {
+        std::vector<float> A, Ar, B, Br, C, Cr;
+        for (int variant = 0; variant < 3; ++variant) {
+            Rig r(sr, 256);
+            r.p.applyPreset(0);
+            r.p.analyzerOn = (variant != 1);
+            r.p.matchOn = (variant != 2);
+            auto& oL = variant == 0 ? A : variant == 1 ? B : C;
+            auto& oR = variant == 0 ? Ar : variant == 1 ? Br : Cr;
+            r.run(inL, inR, oL, oR);
+        }
+        int mis = 0;
+        for (int i = 0; i < n; ++i)
+            if (A[(size_t)i] != B[(size_t)i] || Ar[(size_t)i] != Br[(size_t)i] || A[(size_t)i] != C[(size_t)i]) ++mis;
+        CHECKM(mis == 0, "analyzer on/off or match changed audio in %d samples", mis);
+    }
+
+    // v1.1 analyzer capture: Amount-0 / all-off traces overlap; Default shows a real difference
+    {
+        std::vector<float> rL, rR, o1, o2;
+        makeRich(rL, rR, n, sr);
+        ga::SpectrumAnalyzer an;
+        std::vector<float> sb(ga::SpectrumAnalyzer::kN), sa(ga::SpectrumAnalyzer::kN);
+        {
+            Rig r(sr, 256);
+            ga::Params u; u.amount = 0; u.characterOn = false; u.eqOn = false; u.limiterOn = false; u.limiterDb = 0;
+            r.p.applyParams(u);
+            r.run(rL, rR, o1, o2);
+            r.p.copySpectrum(sb.data(), sa.data(), ga::SpectrumAnalyzer::kN);
+            for (int k = 0; k < 40; ++k) an.update(sb.data(), sa.data(), (float)sr, true);
+            float mx = 0; for (int i = 0; i < ga::SpectrumAnalyzer::kPts; ++i) mx = std::max(mx, std::abs(an.diffDb[(size_t)i]));
+            CHECKM(mx < 0.5f, "Amount 0: traces differ by %f dB", mx);
+            CHECKM(std::abs(an.matchDb) < 0.1f, "Amount 0: match offset %f", an.matchDb);
+        }
+        {
+            Rig r(sr, 256);
+            r.p.applyPreset(0);
+            r.run(rL, rR, o1, o2);
+            r.p.copySpectrum(sb.data(), sa.data(), ga::SpectrumAnalyzer::kN);
+            ga::SpectrumAnalyzer a2;
+            for (int k = 0; k < 40; ++k) a2.update(sb.data(), sa.data(), (float)sr, true);
+            float mx = 0; bool fin = true;
+            for (int i = 0; i < ga::SpectrumAnalyzer::kPts; ++i) { mx = std::max(mx, std::abs(a2.diffDb[(size_t)i])); fin = fin && std::isfinite(a2.dbAfter[(size_t)i]) && std::isfinite(a2.dbBefore[(size_t)i]); }
+            CHECK(fin);
+            CHECKM(mx > 0.5f, "Default: no visible difference (%f dB)", mx);
+            std::printf("  Default on rich signal: low %+.2f mid %+.2f high %+.2f dB (match %+.2f)\n", a2.lowDiff, a2.midDiff, a2.highDiff, a2.matchDb);
+        }
+    }
+
     // State round-trip
     {
         Rig r(sr, 256);
@@ -205,6 +283,26 @@ int main() {
         r.p.setStateInformation(mb.getData(), (int)mb.getSize());
         auto p = r.p.readParams();
         CHECKM(std::abs(p.amount - 130.f) < 0.5f, "state amount %f", p.amount);
+    }
+
+    // v1.1 display settings persist in the state; v1.0 states (no such properties) load with both on
+    {
+        Rig r(sr, 256);
+        r.p.analyzerOn = false; r.p.matchOn = false;
+        juce::MemoryBlock mb;
+        r.p.getStateInformation(mb);
+        r.p.analyzerOn = true; r.p.matchOn = true;
+        r.p.setStateInformation(mb.getData(), (int)mb.getSize());
+        CHECK(!r.p.analyzerOn.load() && !r.p.matchOn.load());
+        // strip the v1.1 properties to imitate a v1.0 project
+        if (auto xml = juce::AudioProcessor::getXmlFromBinary(mb.getData(), (int)mb.getSize())) {
+            xml->removeAttribute("uiAnalyzer"); xml->removeAttribute("uiMatch");
+            juce::MemoryBlock old;
+            juce::AudioProcessor::copyXmlToBinary(*xml, old);
+            r.p.analyzerOn = false; r.p.matchOn = false;
+            r.p.setStateInformation(old.getData(), (int)old.getSize());
+            CHECK(r.p.analyzerOn.load() && r.p.matchOn.load());
+        }
     }
 
     // User presets on disk
@@ -244,8 +342,9 @@ int main() {
     {
         Rig r(sr, 256);
         // pump some audio so meters move
-        std::vector<float> L, R;
-        r.run(inL, inR, L, R);
+        std::vector<float> L, R, richL, richR;
+        makeRich(richL, richR, n, sr);
+        r.run(richL, richR, L, R);
         auto* ed = dynamic_cast<GodAtomEditor*>(r.p.createEditor());
         CHECK(ed != nullptr);
         if (ed) {
@@ -254,34 +353,57 @@ int main() {
                     par->setValueNotifyingHost(par->convertTo0to1((float)idx));
                 ed->applyScaleFromParam();
             };
+            // feed audio through the current settings, then let the analyzer settle before a screenshot
+            auto feed = [&] {
+                r.run(richL, richR, L, R);
+                for (int k = 0; k < 40; ++k) ed->pumpSpectrum();
+            };
             r.p.applyPreset(0);
+            feed();
             juce::Thread::sleep(60);
             CHECK(shot(*ed, shotsDir.getChildFile("default.png")));
             CHECK(shot(*ed, diag.getChildFile("ui-default.png")));
 
-            setScale(0); // 75%
-            juce::Thread::sleep(60);
-            CHECK(shot(*ed, diag.getChildFile("ui-default-75.png")));
-            setScale(4); // 200%
-            juce::Thread::sleep(60);
-            CHECK(shot(*ed, diag.getChildFile("ui-default-200.png")));
+            r.p.matchOn = false; feed();
+            CHECK(shot(*ed, diag.getChildFile("ui-analyzer-match-off.png")));
+            r.p.matchOn = true; feed();
+            CHECK(shot(*ed, diag.getChildFile("ui-analyzer-match-on.png")));
+
+            for (int idx = 0; idx < 5; ++idx) {          // 75, 100, 125, 150, 200 %
+                static const char* nm[5] = { "75", "100", "125", "150", "200" };
+                setScale(idx);
+                juce::Thread::sleep(60);
+                CHECK(shot(*ed, diag.getChildFile(juce::String("ui-default-") + nm[idx] + ".png")));
+            }
             setScale(1); // back to 100%
 
+            r.p.analyzerOn = false;
+            CHECK(shot(*ed, diag.getChildFile("ui-analyzer-off.png")));
+            r.p.analyzerOn = true;
+
             r.p.applyParams([]{ ga::Params p; p.amount = 0; return p; }());
+            feed();
             juce::Thread::sleep(60);
             CHECK(shot(*ed, diag.getChildFile("ui-amount-0.png")));
 
             r.p.applyParams([]{ ga::Params p; p.amount = 200; p.limiterDb = 8; return p; }());
+            feed();
             juce::Thread::sleep(60);
             CHECK(shot(*ed, diag.getChildFile("ui-amount-200.png")));
 
             r.p.applyPreset(2); // Ambient
+            feed();
             juce::Thread::sleep(60);
             CHECK(shot(*ed, diag.getChildFile("ui-ambient.png")));
 
             r.p.applyPreset(3);
+            feed();
             juce::Thread::sleep(60);
             CHECK(shot(*ed, diag.getChildFile("ui-late-night.png")));
+
+            r.p.applyPreset(8); // Loud
+            feed();
+            CHECK(shot(*ed, diag.getChildFile("ui-loud.png")));
 
             r.p.showSettings = true;
             ed->resized();

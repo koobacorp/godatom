@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(GODATOM VERSION 1.0.0 LANGUAGES C CXX)
+project(GODATOM VERSION 1.1.0 LANGUAGES C CXX)
 add_compile_options(-Wno-date-time -Wno-error=date-time)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,7 +28,7 @@ endif()
 set(GODATOM_FORMATS VST3)
 
 juce_add_plugin(GodAtom
-  VERSION 1.0.0
+  VERSION 1.1.0
   COMPANY_NAME koobacorp
   COMPANY_WEBSITE "https://github.com/koobacorp"
   BUNDLE_ID com.koobacorp.godatom
