@@ -337,6 +337,16 @@ void GodAtomProcessor::setStateInformation(const void* data, int size) {
             analyzerOn = vt.hasProperty("uiAnalyzer") ? (bool)vt.getProperty("uiAnalyzer") : true;
             matchOn    = vt.hasProperty("uiMatch")    ? (bool)vt.getProperty("uiMatch")    : true;
             apvts.replaceState(vt);
+            // Bool parameters can hold an in-between raw value (a host or validator may send 0.78) while the
+            // state tree already says 1; replaceState then sees no change. Push the saved values explicitly.
+            for (auto* par : getParameters())
+                if (auto* rp = dynamic_cast<juce::RangedAudioParameter*>(par)) {
+                    auto child = vt.getChildWithProperty("id", rp->paramID);
+                    if (child.isValid() && child.hasProperty("value")) {
+                        const float want = rp->convertTo0to1((float)child.getProperty("value"));
+                        if (std::abs(rp->getValue() - want) > 1.0e-6f) rp->setValueNotifyingHost(want);
+                    }
+                }
         }
 }
 
